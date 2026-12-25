@@ -7,8 +7,30 @@ import streamlit as st
 import streamlit.components.v1 as components
 from dotenv import load_dotenv
 
-# Load environment variables
+# Load environment variables (.env locally + Streamlit Secrets on cloud)
 load_dotenv()
+
+
+def _get_secret_or_env(key: str, default: str | None = None) -> str | None:
+    """Read a config value from environment variables or st.secrets without failing locally."""
+    env_val = os.getenv(key)
+    if env_val:
+        return env_val
+    try:
+        if key in st.secrets:
+            val = st.secrets[key]
+            return str(val) if val is not None else default
+    except Exception:
+        pass
+    return default
+
+
+# Sync top-level Streamlit Secrets into os.environ before importing agent
+for _secret_key in ("LLM_PROVIDER", "GROQ_API_KEY", "GROQ_MODEL", "GROQ_MAX_TOKENS", "OLLAMA_MODEL", "OLLAMA_BASE_URL"):
+    if not os.getenv(_secret_key):
+        _val = _get_secret_or_env(_secret_key)
+        if _val:
+            os.environ[_secret_key] = _val
 
 # App directories
 os.makedirs("data", exist_ok=True)
@@ -89,6 +111,15 @@ if "messages" not in st.session_state:
 if "dataset_name" not in st.session_state:
     st.session_state.dataset_name = None
 
+if "groq_api_key" not in st.session_state:
+    st.session_state.groq_api_key = _get_secret_or_env("GROQ_API_KEY", "") or ""
+
+if "groq_model" not in st.session_state:
+    st.session_state.groq_model = _get_secret_or_env("GROQ_MODEL", "qwen/qwen3.8-27b") or "qwen/qwen3.8-27b"
+
+if "last_upload_token" not in st.session_state:
+    st.session_state.last_upload_token = None
+
 # Store ML Studio intermediate results in session state
 if "ml_anomaly_res" not in st.session_state:
     st.session_state.ml_anomaly_res = None
@@ -110,10 +141,53 @@ if data_store.df is None:
             pass
 
 # --- Helper Functions ---
+def get_agent_config() -> dict:
+    """Build per-session LangGraph config with isolated thread ID, model, and API key."""
+    return {
+        "configurable": {
+            "thread_id": st.session_state.thread_id,
+            "llm_provider": _get_secret_or_env("LLM_PROVIDER", "groq"),
+            "groq_api_key": st.session_state.get("groq_api_key") or _get_secret_or_env("GROQ_API_KEY"),
+            "groq_model": st.session_state.get("groq_model") or _get_secret_or_env("GROQ_MODEL", "qwen/qwen3.8-27b"),
+        }
+    }
+
+
 def reset_conversation():
     st.session_state.thread_id = str(uuid.uuid4())
     st.session_state.messages = []
     st.rerun()
+
+
+def set_active_dataframe(df: pd.DataFrame, display_name: str):
+    """Store DataFrame in the current user's isolated session and reset stale ML state."""
+    data_store.df = df
+    st.session_state.dataset_name = display_name
+    # Clear any previous ML results for fresh dataset
+    st.session_state.ml_anomaly_res = None
+    st.session_state.ml_classification_res = None
+    st.session_state.ml_regression_res = None
+    st.session_state.ml_clustering_res = None
+
+    # Record dataset change in LangGraph memory without burning an LLM API call
+    try:
+        graph.update_state(
+            get_agent_config(),
+            {
+                "messages": [
+                    AIMessage(
+                        content=(
+                            f"Loaded dataset '{display_name}' "
+                            f"({df.shape[0]} rows, {df.shape[1]} columns; "
+                            f"columns: {', '.join(map(str, df.columns))})."
+                        )
+                    )
+                ]
+            },
+        )
+    except Exception:
+        pass
+
 
 def load_file_to_datastore(file_path: str, display_name: str):
     ext = os.path.splitext(file_path)[1].lower()
@@ -124,49 +198,51 @@ def load_file_to_datastore(file_path: str, display_name: str):
     else:
         raise ValueError("Unsupported file format. Please upload CSV or Excel.")
 
-    data_store.df = df
-    st.session_state.dataset_name = display_name
-    # Clear any previous ML results for fresh dataset
-    st.session_state.ml_anomaly_res = None
-    st.session_state.ml_classification_res = None
-    st.session_state.ml_regression_res = None
-    st.session_state.ml_clustering_res = None
+    set_active_dataframe(df, display_name)
 
-    # Notify agent state of new dataset
-    config = {"configurable": {"thread_id": st.session_state.thread_id}}
-    try:
-        graph.invoke({"messages": [HumanMessage(content=f"System Notification: Loaded dataset '{display_name}' ({df.shape[0]} rows, {df.shape[1]} columns).")]}, config=config)
-    except Exception:
-        pass
+
+def load_uploaded_file_to_datastore(uploaded_file):
+    """Read an uploaded Streamlit file directly in memory to avoid shared disk collisions."""
+    ext = os.path.splitext(uploaded_file.name)[1].lower()
+    if ext == ".csv":
+        df = pd.read_csv(uploaded_file)
+    elif ext in [".xlsx", ".xls"]:
+        df = pd.read_excel(uploaded_file)
+    else:
+        raise ValueError("Unsupported file format. Please upload CSV or Excel.")
+
+    set_active_dataframe(df, uploaded_file.name)
+
 
 def extract_chart_paths_from_response(response_dict):
-    """Find any chart HTML files created by visualization or ML tools in this turn."""
+    """Find any chart HTML files created by visualization or ML tools in the current turn."""
     chart_paths = []
     messages = response_dict.get("messages", [])
-    for msg in messages:
+
+    # Only inspect messages generated after the latest user message
+    last_human_idx = -1
+    for idx, msg in enumerate(messages):
+        if isinstance(msg, HumanMessage):
+            last_human_idx = idx
+    turn_messages = messages[last_human_idx + 1:] if last_human_idx >= 0 else messages
+
+    for msg in turn_messages:
         if isinstance(msg, ToolMessage):
             content = msg.content
             if isinstance(content, str):
-                # Search for chart_path or multiple paths in json
                 try:
                     data = json.loads(content)
                     if isinstance(data, dict):
-                        # Single chart path
-                        if data.get("chart_path"):
-                            c_path = os.path.normpath(data["chart_path"])
-                            if os.path.exists(c_path) and c_path not in chart_paths:
-                                chart_paths.append(c_path)
-                        # Nested charts dict
+                        for key in ("chart_path", "residuals_chart_path", "feature_importance_chart_path"):
+                            if data.get(key):
+                                c_path = os.path.normpath(data[key])
+                                if os.path.exists(c_path) and c_path not in chart_paths:
+                                    chart_paths.append(c_path)
                         if isinstance(data.get("charts"), dict):
                             for p in data["charts"].values():
                                 c_path = os.path.normpath(p)
                                 if os.path.exists(c_path) and c_path not in chart_paths:
                                     chart_paths.append(c_path)
-                        # Feature importance chart
-                        if data.get("feature_importance_chart_path"):
-                            c_path = os.path.normpath(data["feature_importance_chart_path"])
-                            if os.path.exists(c_path) and c_path not in chart_paths:
-                                chart_paths.append(c_path)
                 except Exception:
                     pass
     return chart_paths
@@ -179,13 +255,14 @@ def render_html_chart(chart_path: str, height: int = 500):
                 html_content = f.read()
             components.html(html_content, height=height, scrolling=True)
             with open(chart_path, "rb") as f:
-                st.download_button(
-                    label=f"💾 Download Chart ({os.path.basename(chart_path)})",
-                    data=f,
-                    file_name=os.path.basename(chart_path),
-                    mime="text/html",
-                    key=f"dl_chart_{os.path.basename(chart_path)}_{uuid.uuid4().hex[:6]}"
-                )
+                chart_bytes = f.read()
+            st.download_button(
+                label=f"💾 Download Chart ({os.path.basename(chart_path)})",
+                data=chart_bytes,
+                file_name=os.path.basename(chart_path),
+                mime="text/html",
+                key=f"dl_chart_{os.path.basename(chart_path)}_{uuid.uuid4().hex[:6]}"
+            )
         except Exception as e:
             st.warning(f"Could not render chart: {e}")
 
@@ -193,23 +270,33 @@ def render_html_chart(chart_path: str, height: int = 500):
 with st.sidebar:
     st.title("⚙️ Configuration")
 
-    # API Status
-    groq_api_key = os.getenv("GROQ_API_KEY")
-    if groq_api_key:
-        st.markdown('<span class="badge-success">● Groq API Connected</span>', unsafe_allow_html=True)
+    # API Status (per-session key or environment/secrets)
+    active_provider = (_get_secret_or_env("LLM_PROVIDER", "groq") or "groq").lower()
+    if active_provider == "ollama":
+        st.markdown('<span class="badge-success">● Ollama Provider Active</span>', unsafe_allow_html=True)
     else:
-        st.markdown('<span class="badge-warning">⚠ GROQ_API_KEY Not Found</span>', unsafe_allow_html=True)
-        user_key = st.text_input("Enter Groq API Key:", type="password")
-        if user_key:
-            os.environ["GROQ_API_KEY"] = user_key
-            st.rerun()
+        groq_api_key = st.session_state.get("groq_api_key") or _get_secret_or_env("GROQ_API_KEY")
+        if groq_api_key:
+            st.markdown('<span class="badge-success">● Groq API Connected</span>', unsafe_allow_html=True)
+        else:
+            st.markdown('<span class="badge-warning">⚠ GROQ_API_KEY Not Found</span>', unsafe_allow_html=True)
+            user_key = st.text_input("Enter Groq API Key:", type="password")
+            if user_key:
+                st.session_state.groq_api_key = user_key.strip()
+                st.rerun()
 
-    model_options = ["qwen/qwen3.8-27b", "openai/gpt-oss-120b", "openai/gpt-oss-20b"]
-    curr_model = os.getenv("GROQ_MODEL", "qwen/qwen3.8-27b")
-    default_idx = model_options.index(curr_model) if curr_model in model_options else 0
-    selected_model = st.selectbox("Groq Model", model_options, index=default_idx)
-    if selected_model != os.getenv("GROQ_MODEL"):
-        os.environ["GROQ_MODEL"] = selected_model
+        model_options = [
+            "qwen/qwen3.8-27b",
+            "llama-3.3-70b-versatile",
+            "openai/gpt-oss-120b",
+            "openai/gpt-oss-20b",
+        ]
+        curr_model = st.session_state.get("groq_model", "qwen/qwen3.8-27b")
+        if curr_model not in model_options:
+            model_options.insert(0, curr_model)
+        default_idx = model_options.index(curr_model)
+        selected_model = st.selectbox("Groq Model", model_options, index=default_idx)
+        st.session_state.groq_model = selected_model
 
     st.divider()
 
@@ -224,7 +311,7 @@ with st.sidebar:
 
     if dataset_source == "Sample Dataset (Titanic)":
         sample_path = os.path.join("data", "Titanic-Dataset.csv")
-        if st.button("Load Titanic Dataset", use_container_width=True):
+        if st.button("Load Titanic Dataset", width="stretch"):
             if os.path.exists(sample_path):
                 load_file_to_datastore(sample_path, "Titanic-Dataset.csv")
                 st.success("Loaded Titanic-Dataset.csv!")
@@ -234,13 +321,15 @@ with st.sidebar:
     else:
         uploaded_file = st.file_uploader("Upload CSV or Excel file", type=["csv", "xlsx", "xls"])
         if uploaded_file is not None:
-            if st.session_state.dataset_name != uploaded_file.name:
-                saved_path = os.path.join("data", uploaded_file.name)
-                with open(saved_path, "wb") as f:
-                    f.write(uploaded_file.getbuffer())
-                load_file_to_datastore(saved_path, uploaded_file.name)
-                st.success(f"Uploaded and loaded: {uploaded_file.name}")
-                st.rerun()
+            upload_token = (uploaded_file.name, uploaded_file.size)
+            if st.session_state.last_upload_token != upload_token:
+                try:
+                    load_uploaded_file_to_datastore(uploaded_file)
+                    st.session_state.last_upload_token = upload_token
+                    st.success(f"Uploaded and loaded: {uploaded_file.name}")
+                    st.rerun()
+                except Exception as e:
+                    st.error(f"Failed to load uploaded file: {e}")
 
     # Dataset Summary Metrics
     if data_store.df is not None:
@@ -255,12 +344,12 @@ with st.sidebar:
         st.metric("Missing Values", f"{missing_count:,}")
 
         with st.expander("🔍 View Data Preview"):
-            st.dataframe(data_store.df.head(10), use_container_width=True)
+            st.dataframe(data_store.df.head(10), width="stretch")
             st.caption("Column Types:")
             st.json({col: str(dtype) for col, dtype in data_store.df.dtypes.items()})
 
     st.divider()
-    if st.button("🗑️ Clear Chat History", use_container_width=True):
+    if st.button("🗑️ Clear Chat History", width="stretch"):
         reset_conversation()
 
 # --- Main App Header ---
@@ -284,15 +373,15 @@ with main_tab_chat:
     q_col1, q_col2, q_col3, q_col4, q_col5 = st.columns(5)
 
     suggested_prompt = None
-    if q_col1.button("📋 Dataset Info", use_container_width=True):
+    if q_col1.button("📋 Dataset Info", width="stretch"):
         suggested_prompt = "Show dataset information"
-    if q_col2.button("📈 Age Box Plot", use_container_width=True):
+    if q_col2.button("📈 Age Box Plot", width="stretch"):
         suggested_prompt = "Create a box plot of Age grouped by Pclass"
-    if q_col3.button("🔍 SQL Query", use_container_width=True):
+    if q_col3.button("🔍 SQL Query", width="stretch"):
         suggested_prompt = "Using SQL, calculate the survival rate and passenger count for each passenger class."
-    if q_col4.button("🚨 Find Anomalies", use_container_width=True):
+    if q_col4.button("🚨 Find Anomalies", width="stretch"):
         suggested_prompt = "Detect unusual records and outliers in this dataset using Isolation Forest."
-    if q_col5.button("🎯 Train Classifier", use_container_width=True):
+    if q_col5.button("🎯 Train Classifier", width="stretch"):
         suggested_prompt = "Train a classification model to predict Survived and show its accuracy and feature importances."
 
     # Display Chat History
@@ -314,12 +403,13 @@ with main_tab_chat:
 
         with st.chat_message("assistant"):
             with st.spinner("Analyzing data and executing tools..."):
-                config = {"configurable": {"thread_id": st.session_state.thread_id}}
+                config = get_agent_config()
                 try:
-                    response = graph.invoke(
-                        {"messages": [HumanMessage(content=active_input)]},
-                        config=config
-                    )
+                    with data_store.session_scope(st.session_state):
+                        response = graph.invoke(
+                            {"messages": [HumanMessage(content=active_input)]},
+                            config=config
+                        )
 
                     ai_content = response["messages"][-1].content
                     chart_paths = extract_chart_paths_from_response(response)
@@ -419,7 +509,7 @@ with main_tab_ml:
             with col_cfg2:
                 st.write("")
                 st.write("")
-                run_anomaly_btn = st.button("🚀 Run Anomaly Detection", use_container_width=True)
+                run_anomaly_btn = st.button("🚀 Run Anomaly Detection", width="stretch")
 
             if run_anomaly_btn:
                 with st.spinner("Training Isolation Forest and scoring anomalies..."):
@@ -444,7 +534,7 @@ with main_tab_ml:
                 st.markdown("#### 📋 Top Flagged Records")
                 st.caption(res["note"])
                 flagged_df = data_store.df.loc[res["flagged_indices"]].copy()
-                st.dataframe(flagged_df.head(50), use_container_width=True)
+                st.dataframe(flagged_df.head(50), width="stretch")
 
                 csv_data = flagged_df.to_csv(index=True).encode("utf-8")
                 st.download_button(
@@ -467,7 +557,7 @@ with main_tab_ml:
             with c_c3:
                 st.write("")
                 st.write("")
-                train_clf_btn = st.button("🚀 Train Classifier", use_container_width=True)
+                train_clf_btn = st.button("🚀 Train Classifier", width="stretch")
 
             if train_clf_btn:
                 with st.spinner("Training Random Forest Classifier (zero data leakage)..."):
@@ -521,7 +611,7 @@ with main_tab_ml:
             with r_c3:
                 st.write("")
                 st.write("")
-                train_reg_btn = st.button("🚀 Train Regressor", use_container_width=True)
+                train_reg_btn = st.button("🚀 Train Regressor", width="stretch")
 
             if train_reg_btn:
                 with st.spinner("Training Random Forest Regressor..."):
@@ -570,7 +660,7 @@ with main_tab_ml:
                 n_clusters_val = st.slider("Number of Clusters (K)", min_value=2, max_value=8, value=3)
                 run_elbow_check = st.checkbox("Include Elbow Method Analysis", value=False)
 
-            run_cluster_btn = st.button("🚀 Run K-Means Clustering", use_container_width=True)
+            run_cluster_btn = st.button("🚀 Run K-Means Clustering", width="stretch")
 
             if run_cluster_btn:
                 if len(cluster_features) < 2:
@@ -607,11 +697,11 @@ with main_tab_ml:
 
                 st.markdown("#### 👥 Cluster Size Distribution")
                 dist_df = pd.DataFrame.from_dict(res["cluster_distribution"], orient="index")
-                st.dataframe(dist_df, use_container_width=True)
+                st.dataframe(dist_df, width="stretch")
 
                 st.markdown("#### 🏷️ Cluster Feature Profiles (Mean Values)")
                 prof_df = pd.DataFrame.from_dict(res["cluster_profiles"], orient="index")
-                st.dataframe(prof_df, use_container_width=True)
+                st.dataframe(prof_df, width="stretch")
 
         # --- SUB-TAB 6: SAVED MODEL REGISTRY ---
         with ml_sub_models:
@@ -631,7 +721,7 @@ with main_tab_ml:
                         "Target": m.get("target_name") or "-",
                         "Created At": m.get("created_at", "")[:19].replace("T", " ")
                     })
-                st.dataframe(pd.DataFrame(table_rows), use_container_width=True)
+                st.dataframe(pd.DataFrame(table_rows), width="stretch")
 
                 st.markdown("#### 🔎 Model Inspector")
                 inspect_id = st.selectbox("Select Model to Inspect Metadata:", options=[m["model_id"] for m in saved_models])

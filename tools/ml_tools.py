@@ -4,6 +4,7 @@ Exposes Anomaly Detection, Classification, Regression, Clustering,
 Model Evaluation, and Inference to LangGraph.
 """
 import json
+import numpy as np
 import pandas as pd
 from typing import Dict, Any, List, Optional
 from langchain_core.tools import tool
